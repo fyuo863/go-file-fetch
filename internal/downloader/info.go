@@ -1,6 +1,8 @@
 package downloader
 
 import (
+	"context"
+	"fmt"
 	"go-file-fetch/internal/config"
 	"net/http"
 	"net/url"
@@ -9,44 +11,50 @@ import (
 	"strings"
 )
 
-func HandleInfo() error {
-	req, _ := http.NewRequest("GET", config.UI.Url, nil)
-	req.Header.Set("User-Agent", config.UI.UserHeaders.UserAgent)
-	req.Header.Set("Sec-CH-UA", config.UI.UserHeaders.SecChUa)
-	req.Header.Set("Sec-CH-UA-Mobile", config.UI.UserHeaders.SecChUaMobile)
-	req.Header.Set("Sec-CH-UA-Platform", config.UI.UserHeaders.SecChUaPlatform)
-	req.Header.Set("Range", "bytes=0-0")
+func validator(resp *http.Response) string {
+	tag := resp.Header.Get("ETag")
+	if len(tag) >= 2 && strings.HasPrefix(tag, `"`) && strings.HasSuffix(tag, `"`) {
+		return tag
+	}
+	if date := resp.Header.Get("Last-Modified"); date != "" {
+		if _, err := http.ParseTime(date); err == nil {
+			return date
+		}
+	}
+	return ""
+}
 
-	resp, err := Client.HTTPClient.Do(req)
+func HandleInfo(ctx context.Context) error {
+	config.UI.Validator = ""
+	resp, err := request(ctx, &interval{0, 1})
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-	getFileInfo(resp)
-	getFileName(resp)
-	//fmt.Println(config.UI)
-	return nil
-}
-
-// 判断是否支持断点续传 (检查 206 状态码)
-func getFileInfo(resp *http.Response) {
-	if resp.StatusCode == http.StatusPartialContent {
-		config.UI.AcceptRanges = true // 确认支持断点续传
-
-		// 解析 Content-Range: bytes 0-0/524288000
-		contentRange := resp.Header.Get("Content-Range")
-		if pos := strings.LastIndex(contentRange, "/"); pos != -1 {
-			sizeStr := contentRange[pos+1:]
-			size, _ := strconv.ParseInt(sizeStr, 10, 64)
-			config.UI.Size = size // 成功获取分块前的文件总大小
+	defer func() { _ = resp.Body.Close() }()
+	src := config.UI
+	src.Validator = validator(resp)
+	src.AcceptRanges = false
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		raw, ok := strings.CutPrefix(resp.Header.Get("Content-Range"), "bytes 0-0/")
+		size, err := strconv.ParseInt(raw, 10, 64)
+		if !ok || err != nil || size <= 0 {
+			return fmt.Errorf("无效 Content-Range: %s", raw)
 		}
-	} else {
-		// 核心修复：当状态码是 200 或者其他不是 206 的状态时，走这里！
-		config.UI.AcceptRanges = false
-		config.UI.Size = resp.ContentLength // 正常获取普通响应的文件大小
+		src.Size = size
+		src.AcceptRanges = src.Validator != ""
+	case http.StatusOK:
+		src.Size = resp.ContentLength
+	case http.StatusRequestedRangeNotSatisfiable:
+		if resp.Header.Get("Content-Range") != "bytes */0" {
+			return fmt.Errorf("HTTP %s", resp.Status)
+		}
+		src.Size = 0
+	default:
+		return fmt.Errorf("HTTP %s", resp.Status)
 	}
+	getFileName(resp)
+	return nil
 }
 
 func getFileName(resp *http.Response) {

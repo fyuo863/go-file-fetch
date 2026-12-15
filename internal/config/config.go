@@ -7,7 +7,7 @@ type UrlInfo struct {
 	DownloadDir  string
 	Size         int64
 	AcceptRanges bool
-	//tracker      *monitor.ProgressTracker
+	Validator    string
 }
 
 // 💡 关键：定义一个外部可以访问的全局变量指针
